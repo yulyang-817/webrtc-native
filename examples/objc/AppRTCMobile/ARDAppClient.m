@@ -121,6 +121,7 @@ static int const kKbpsMultiplier = 1000;
 @synthesize loopbackChannel = _loopbackChannel;
 @synthesize turnClient = _turnClient;
 @synthesize peerConnection = _peerConnection;
+@synthesize loopbackPeerConnection = _loopbackPeerConnection;
 @synthesize factory = _factory;
 @synthesize messageQueue = _messageQueue;
 @synthesize isTurnComplete = _isTurnComplete;
@@ -249,6 +250,34 @@ static int const kKbpsMultiplier = 1000;
 
   // Request TURN.
   __weak ARDAppClient *weakSelf = self;
+  
+  // For loopback mode, skip server requests and setup dual peer connection
+  if (isLoopback) {
+    RTCLogInfo(@"Loopback mode: setting up dual peer connections");
+    // Use STUN server
+    RTC_OBJC_TYPE(RTCIceServer) *stunServer = 
+        [[RTC_OBJC_TYPE(RTCIceServer) alloc] initWithURLStrings:@[@"stun:stun.l.google.com:19302"]];
+    [_iceServers addObject:stunServer];
+    
+    _roomId = roomId;
+    _clientId = @"LOOPBACK_CLIENT";
+    _isInitiator = YES;
+    _isTurnComplete = YES;
+    
+    // Setup main peer connection
+    [self startSignalingIfReady];
+    
+    // Create second peer connection for loopback after a short delay
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), 
+                   dispatch_get_main_queue(), ^{
+      ARDAppClient *strongSelf = weakSelf;
+      if (strongSelf) {
+        [strongSelf createLoopbackPeerConnection];
+      }
+    });
+    return;
+  }
+  
   [_turnClient requestServersWithCompletionHandler:^(NSArray *turnServers,
                                                      NSError *error) {
     if (error) {
@@ -329,6 +358,8 @@ static int const kKbpsMultiplier = 1000;
 #endif
   [_peerConnection close];
   _peerConnection = nil;
+  [_loopbackPeerConnection close];
+  _loopbackPeerConnection = nil;
   self.state = kARDAppClientStateDisconnected;
 #if defined(WEBRTC_IOS)
   if (kARDAppClientEnableTracing) {
@@ -431,9 +462,28 @@ static int const kKbpsMultiplier = 1000;
 - (void)peerConnection:(RTC_OBJC_TYPE(RTCPeerConnection) *)peerConnection
     didGenerateIceCandidate:(RTC_OBJC_TYPE(RTCIceCandidate) *)candidate {
   dispatch_async(dispatch_get_main_queue(), ^{
-    ARDICECandidateMessage *message =
-        [[ARDICECandidateMessage alloc] initWithCandidate:candidate];
-    [self sendSignalingMessage:message];
+    // In loopback mode, forward ICE candidates between the two peer connections
+    if (self->_isLoopback) {
+      if (peerConnection == self.peerConnection && self.loopbackPeerConnection) {
+        RTCLogInfo(@"Loopback: Forwarding ICE candidate from main to loopback peer");
+        [self.loopbackPeerConnection addIceCandidate:candidate completionHandler:^(NSError *error) {
+          if (error) {
+            RTCLogError(@"Loopback: Failed to add ICE candidate to loopback peer: %@", error);
+          }
+        }];
+      } else if (peerConnection == self.loopbackPeerConnection && self.peerConnection) {
+        RTCLogInfo(@"Loopback: Forwarding ICE candidate from loopback to main peer");
+        [self.peerConnection addIceCandidate:candidate completionHandler:^(NSError *error) {
+          if (error) {
+            RTCLogError(@"Loopback: Failed to add ICE candidate to main peer: %@", error);
+          }
+        }];
+      }
+    } else {
+      ARDICECandidateMessage *message =
+          [[ARDICECandidateMessage alloc] initWithCandidate:candidate];
+      [self sendSignalingMessage:message];
+    }
   });
 }
 
@@ -494,6 +544,7 @@ static int const kKbpsMultiplier = 1000;
       [self.delegate appClient:self didError:sdpError];
       return;
     }
+    BOOL isLoopback = self->_isLoopback;  // Capture before creating blocks
     __weak ARDAppClient *weakSelf = self;
     [self.peerConnection
         setLocalDescription:sdp
@@ -502,9 +553,59 @@ static int const kKbpsMultiplier = 1000;
             [strongSelf peerConnection:strongSelf.peerConnection
                 didSetSessionDescriptionWithError:sldError];
           }];
-    ARDSessionDescriptionMessage *message =
-        [[ARDSessionDescriptionMessage alloc] initWithDescription:sdp];
-    [self sendSignalingMessage:message];
+    
+    // In loopback mode, forward SDP to the second peer connection
+    if (isLoopback && sdp.type == RTCSdpTypeOffer) {
+      RTCLogInfo(@"Loopback mode: forwarding offer to loopback peer");
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), 
+                     dispatch_get_main_queue(), ^{
+        ARDAppClient *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.loopbackPeerConnection) {
+          [strongSelf.loopbackPeerConnection setRemoteDescription:sdp
+                                                completionHandler:^(NSError *remoteError) {
+            if (remoteError) {
+              RTCLogError(@"Loopback: Failed to set remote offer: %@", remoteError);
+              return;
+            }
+            RTCLogInfo(@"Loopback: Creating answer");
+            ARDAppClient *strongerSelf = weakSelf;
+            [strongerSelf.loopbackPeerConnection answerForConstraints:[strongerSelf defaultAnswerConstraints]
+                                                    completionHandler:^(RTC_OBJC_TYPE(RTCSessionDescription) *answerSdp, NSError *answerError) {
+              if (answerError) {
+                RTCLogError(@"Loopback: Failed to create answer: %@", answerError);
+                return;
+              }
+              ARDAppClient *strongestSelf = weakSelf;
+              [strongestSelf.loopbackPeerConnection setLocalDescription:answerSdp
+                                                      completionHandler:^(NSError *localError) {
+                if (localError) {
+                  RTCLogError(@"Loopback: Failed to set local answer: %@", localError);
+                  return;
+                }
+                RTCLogInfo(@"Loopback: Forwarding answer back to main peer");
+                ARDAppClient *finalSelf = weakSelf;
+                [finalSelf.peerConnection setRemoteDescription:answerSdp
+                                             completionHandler:^(NSError *remoteAnswerError) {
+                  if (!remoteAnswerError) {
+                    RTCLogInfo(@"Loopback: SDP exchange complete, setting up remote video");
+                    // Now setup the remote video track from loopback peer
+                    ARDAppClient *veryFinalSelf = weakSelf;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                      [veryFinalSelf setupLoopbackRemoteVideo];
+                    });
+                  }
+                }];
+              }];
+            }];
+          }];
+        }
+      });
+    } else if (!isLoopback) {
+      ARDSessionDescriptionMessage *message =
+          [[ARDSessionDescriptionMessage alloc] initWithDescription:sdp];
+      [self sendSignalingMessage:message];
+    }
+    
     [self setMaxBitrateForPeerConnectionVideoSender];
   });
 }
@@ -704,6 +805,11 @@ static int const kKbpsMultiplier = 1000;
 // through the room server, whereas the callee will send messages over the
 // signaling channel.
 - (void)sendSignalingMessage:(ARDSignalingMessage *)message {
+  // In loopback mode, don't send messages to server
+  if (_isLoopback) {
+    RTCLogInfo(@"Loopback mode: skipping signaling message send");
+    return;
+  }
   if (_isInitiator) {
     __weak ARDAppClient *weakSelf = self;
     [_roomServerClient
@@ -786,6 +892,50 @@ static int const kKbpsMultiplier = 1000;
   }
 }
 
+- (void)createLoopbackPeerConnection {
+  RTCLogInfo(@"Creating loopback peer connection");
+  
+  RTC_OBJC_TYPE(RTCMediaConstraints) *constraints =
+      [self defaultPeerConnectionConstraints];
+  RTC_OBJC_TYPE(RTCConfiguration) *config =
+      [[RTC_OBJC_TYPE(RTCConfiguration) alloc] init];
+  config.iceServers = _iceServers;
+  config.sdpSemantics = RTCSdpSemanticsUnifiedPlan;
+  
+  _loopbackPeerConnection = [_factory peerConnectionWithConfiguration:config
+                                                          constraints:constraints
+                                                             delegate:self];
+  
+  RTCLogInfo(@"Loopback peer connection created");
+}
+
+- (void)setupLoopbackRemoteVideo {
+  RTCLogInfo(@"Setting up loopback remote video track");
+  
+  if (!_loopbackPeerConnection) {
+    RTCLogError(@"Loopback peer connection is nil");
+    return;
+  }
+  
+  // Find the video transceiver from loopback peer connection
+  RTC_OBJC_TYPE(RTCRtpTransceiver) *videoTransceiver = nil;
+  for (RTC_OBJC_TYPE(RTCRtpTransceiver) *transceiver in _loopbackPeerConnection.transceivers) {
+    if (transceiver.mediaType == RTCRtpMediaTypeVideo) {
+      videoTransceiver = transceiver;
+      break;
+    }
+  }
+  
+  if (videoTransceiver && videoTransceiver.receiver.track) {
+    RTC_OBJC_TYPE(RTCVideoTrack) *remoteVideoTrack = 
+        (RTC_OBJC_TYPE(RTCVideoTrack) *)videoTransceiver.receiver.track;
+    RTCLogInfo(@"Loopback: Found remote video track: %@", remoteVideoTrack.trackId);
+    [_delegate appClient:self didReceiveRemoteVideoTrack:remoteVideoTrack];
+  } else {
+    RTCLogError(@"Loopback: No video transceiver or track found");
+  }
+}
+
 - (RTC_OBJC_TYPE(RTCVideoTrack) *)createLocalVideoTrack {
   if ([_settings currentAudioOnlySettingFromStore]) {
     return nil;
@@ -822,21 +972,18 @@ static int const kKbpsMultiplier = 1000;
   if (!self.hasJoinedRoomServerRoom) {
     return;
   }
+  // Skip WebSocket connection in loopback mode
+  if (_isLoopback) {
+    RTCLogInfo(@"Loopback mode: skipping WebSocket connection");
+    return;
+  }
   // Open WebSocket connection.
   if (!_channel) {
     _channel = [[ARDWebSocketChannel alloc] initWithURL:_websocketURL
                                                 restURL:_websocketRestURL
                                                delegate:self];
-    if (_isLoopback) {
-      _loopbackChannel =
-          [[ARDLoopbackWebSocketChannel alloc] initWithURL:_websocketURL
-                                                   restURL:_websocketRestURL];
-    }
   }
   [_channel registerForRoomId:_roomId clientId:_clientId];
-  if (_isLoopback) {
-    [_loopbackChannel registerForRoomId:_roomId clientId:@"LOOPBACK_CLIENT_ID"];
-  }
 }
 
 #pragma mark - Defaults
